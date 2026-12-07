@@ -40,8 +40,8 @@ class UNetControlNet(UNet):
                 "add_79": "down_block_res_7",
                 "add_123": "down_block_res_8",
             }
-        
-        
+
+
     def init(self, config):
         self.controlnet = ControlNet(config)
 
@@ -49,12 +49,11 @@ class UNetControlNet(UNet):
         control_type = [0] * 8
         control_type[config.control_mode] = 1
         self.control_type = np.array([control_type], dtype=np.float32)
+        self.use_fp16_controlnet = config.use_fp16_controlnet
 
         self.control_start_step = math.ceil(config.steps * config.control_guidance_start)
         self.control_end_step = math.floor(config.steps * config.control_guidance_end) - 1
         self.conditioning_scale = config.control_scale
-        if config.control_mode == 7: # repaint
-            self.add_noise = self.add_noise_for_repaint
         self.guess_mode = False
         self.controlnet_results = []
         self.controlnet_uncond_results = []
@@ -68,17 +67,30 @@ class UNetControlNet(UNet):
         #     image_np = image.preprocess_image(img, for_vae=False)
         image_np = image.preprocess_image(img, for_vae=False)
         self.controlnet_cond = image_np
-    
+
     def run_controlnet(self, latents, timestep, base_inputs, encoder_hidden_states, is_uncond=False):
-        cnet_inputs = {
-            "sample": latents.astype(np.float32),
-            "timestep": timestep.astype(np.float32),
-            "encoder_hidden_states": encoder_hidden_states.astype(np.float32),
-            "controlnet_cond": self.controlnet_cond.astype(np.float32),
-            "control_type": self.control_type,
-            "control_type_idx": self.control_type_idx,
-            **base_inputs
-        }
+        if self.use_fp16_controlnet:
+            cnet_inputs = {
+                "sample": latents.astype(np.float16),
+                "timestep": timestep.astype(np.float16),
+                "encoder_hidden_states": encoder_hidden_states.astype(np.float16),
+                "controlnet_cond": self.controlnet_cond.astype(np.float16),
+                "control_type": self.control_type.astype(np.float16),
+                "control_type_idx": self.control_type_idx,
+                "text_embeds": base_inputs["text_embeds"].astype(np.float32),
+                "time_ids": base_inputs["time_ids"].astype(np.float16),
+            }
+        else:
+            cnet_inputs = {
+                "sample": latents.astype(np.float32),
+                "timestep": timestep.astype(np.float32),
+                "encoder_hidden_states": encoder_hidden_states.astype(np.float32),
+                "controlnet_cond": self.controlnet_cond.astype(np.float32),
+                "control_type": self.control_type.astype(np.float32),
+                "control_type_idx": self.control_type_idx,
+                "text_embeds": base_inputs["text_embeds"].astype(np.float32),
+                "time_ids": base_inputs["time_ids"].astype(np.float32),
+            }
         if not is_uncond:
             self.controlnet_results = self.controlnet.run(cnet_inputs, False)
         else:
@@ -90,7 +102,7 @@ class UNetControlNet(UNet):
             self.is_active_controlnet = (self.control_start_step <= step <= self.control_end_step)
             if self.is_active_controlnet:
                 self.run_controlnet(latents, timestep, base_inputs, encoder_hidden_states, is_uncond)
-            
+
         noise_pred, is_uncond = super().forward(latents, timestep, base_inputs, encoder_hidden_states, step, is_uncond)
         return noise_pred, is_uncond
 
@@ -101,7 +113,7 @@ class UNetControlNet(UNet):
             for k,v in self.adapter_dict.items():
                 skip_connections[k] = skip_connections[k] + controlnet_results[v] * self.conditioning_scale
                 # skip_connections[k] = skip_connections[k] + self.controlnet_results[v] * self.conditioning_scale
-    
+
         return skip_connections
 
     def run_part2(self, feed_mid, is_uncond):
@@ -111,14 +123,14 @@ class UNetControlNet(UNet):
             result = result + controlnet_results["mid_block_res"] * self.conditioning_scale
             # result = result + self.controlnet_results["mid_block_res"] * self.conditioning_scale
         return result
-         
+
     def add_noise_for_repaint(self, init_latents, latents, mask, scheduler, timestep, config):
         current_noise = scheduler.generate_noise_latents(config)
         init_latents_proper_noise = scheduler.add_noise(init_latents, current_noise, np.array([timestep]))
-    
+
         # マスクを使ってブレンド
         # mask が 1.0 (白) の部分は latents（新しい絵）
         # mask が 0.0 (黒) の部分は init_latents_proper_noise（元画像＋その時点のノイズ）
         latents = (1.0 - mask) * init_latents_proper_noise + mask * latents
         return latents
-        
+
